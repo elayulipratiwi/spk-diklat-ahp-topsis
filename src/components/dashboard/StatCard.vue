@@ -5,14 +5,14 @@ defineProps({
   value: [String, Number],
   description: String,
   icon: {
-    type: Object,
-    required: true
+    type: [Object, Function],
+    required: true,
   },
   color: {
     type: String,
-    default: 'blue'
-  }
-})
+    default: "blue",
+  },
+});
 </script>
 
 <template>

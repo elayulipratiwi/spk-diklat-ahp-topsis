@@ -4,7 +4,6 @@ import { useActiveBatch } from "./useActiveBatch";
 
 export function useDashboard() {
   const { activeBatch, fetchActiveBatches } = useActiveBatch();
-
   const batch = activeBatch;
 
   const loading = ref(true);
@@ -17,7 +16,13 @@ export function useDashboard() {
 
   const latestRun = ref(null);
   const rankings = ref([]);
-  const scoreDistribution = ref([]);
+
+  const scoreDistribution = ref(
+    [1, 2, 3, 4, 5].map((score) => ({
+      score,
+      total: 0,
+    })),
+  );
 
   const distributionTotal = computed(() =>
     scoreDistribution.value.reduce((sum, item) => sum + item.total, 0),
@@ -37,12 +42,12 @@ export function useDashboard() {
     }));
   }
 
-  const fetchDashboard = async () => {
+  async function fetchDashboard() {
     loading.value = true;
     error.value = "";
 
     try {
-      // Pastikan daftar periode dan periode aktif tersedia
+      // 1. Ambil periode aktif
       const batchLoaded = await fetchActiveBatches();
 
       if (!batchLoaded) {
@@ -51,29 +56,34 @@ export function useDashboard() {
 
       const selectedBatch = batch.value;
 
-      // Kriteria digunakan bersama oleh semua periode
+      // 2. Ambil total kriteria (berlaku global)
       const { count: criteriaCount, error: criteriaError } = await supabase
         .from("criteria")
-        .select("*", { count: "exact", head: true });
+        .select("*", {
+          count: "exact",
+          head: true,
+        });
 
       if (criteriaError) throw criteriaError;
 
       totalCriteria.value = criteriaCount ?? 0;
 
-      // Jika belum ada periode aktif, kosongkan data periode
+      // Jika belum ada periode aktif
       if (!selectedBatch) {
         resetDashboard();
-        return;
+        return true;
       }
 
-      // Ambil peserta hanya dari periode aktif
+      // 3. Ambil peserta berdasarkan periode aktif
       const {
         data: participantData,
         count: participantCount,
         error: participantError,
       } = await supabase
         .from("participants")
-        .select("id", { count: "exact" })
+        .select("id", {
+          count: "exact",
+        })
         .eq("batch_id", selectedBatch.id);
 
       if (participantError) throw participantError;
@@ -84,7 +94,7 @@ export function useDashboard() {
 
       totalParticipants.value = participantCount ?? 0;
 
-      // Ambil jumlah penilaian dan distribusi skor periode aktif
+      // 4. Ambil penilaian peserta pada periode aktif
       if (participantIds.length > 0) {
         const {
           data: assessmentData,
@@ -92,7 +102,9 @@ export function useDashboard() {
           error: assessmentError,
         } = await supabase
           .from("assessments")
-          .select("score", { count: "exact" })
+          .select("score", {
+            count: "exact",
+          })
           .in("participant_id", participantIds);
 
         if (assessmentError) throw assessmentError;
@@ -114,63 +126,110 @@ export function useDashboard() {
         }));
       }
 
-      // Hitung seluruh perhitungan pada periode aktif
-      const { count: runCount, error: runCountError } = await supabase
-        .from("decision_runs")
-        .select("*", { count: "exact", head: true })
+      // 5. Ambil jumlah seluruh riwayat perhitungan
+      const { count: historyCount, error: historyCountError } = await supabase
+        .from("calculation_history")
+        .select("*", {
+          count: "exact",
+          head: true,
+        })
         .eq("batch_id", selectedBatch.id);
 
-      if (runCountError) throw runCountError;
+      if (historyCountError) throw historyCountError;
 
-      totalRuns.value = runCount ?? 0;
+      totalRuns.value = historyCount ?? 0;
 
-      // Ambil perhitungan terakhir dari periode aktif
-      const { data: runData, error: latestError } = await supabase
-        .from("decision_runs")
-        .select("id, batch_id, run_name, created_at, consistency_ratio, status")
+      // 6. Ambil riwayat perhitungan terbaru
+      const { data: historyData, error: historyError } = await supabase
+        .from("calculation_history")
+        .select(
+          `
+          id,
+          batch_id,
+          batch_name,
+          method,
+          total_participants,
+          consistency_ratio,
+          calculated_at
+        `,
+        )
         .eq("batch_id", selectedBatch.id)
-        .eq("status", "completed")
-        .order("created_at", { ascending: false })
+        .order("calculated_at", {
+          ascending: false,
+        })
         .limit(1)
         .maybeSingle();
 
-      if (latestError) throw latestError;
+      if (historyError) throw historyError;
 
-      latestRun.value = runData;
+      // Reset data sebelumnya sebelum mengisi data terbaru
+      latestRun.value = null;
+      rankings.value = [];
 
-      // Ambil maksimal 5 ranking dari perhitungan terakhir
-      if (runData) {
-        const { data: rankingData, error: rankingError } = await supabase
-          .from("decision_results")
-          .select(
-            `
-            id,
-            rank,
-            preference_value,
-            participant:participants (
-              id,
-              code,
-              name
-            )
-          `,
-          )
-          .eq("run_id", runData.id)
-          .order("rank", { ascending: true })
-          .limit(5);
-
-        if (rankingError) throw rankingError;
-
-        rankings.value = rankingData ?? [];
-      } else {
-        rankings.value = [];
+      if (!historyData) {
+        return true;
       }
+
+      // Pertahankan nama properti agar kompatibel
+      // dengan komponen Dashboard sebelumnya.
+      latestRun.value = {
+        ...historyData,
+        run_name: historyData.method,
+        created_at: historyData.calculated_at,
+        status: "completed",
+      };
+
+      // 7. Ambil lima ranking terbaik dari riwayat terbaru
+      const { data: rankingData, error: rankingError } = await supabase
+        .from("calculation_history_details")
+        .select(
+          `
+          id,
+          history_id,
+          participant_id,
+          participant_code,
+          participant_name,
+          rank,
+          positive_distance,
+          negative_distance,
+          preference_value
+        `,
+        )
+        .eq("history_id", historyData.id)
+        .order("rank", {
+          ascending: true,
+        })
+        .limit(5);
+
+      if (rankingError) throw rankingError;
+
+      // Pertahankan struktur participant yang sebelumnya
+      // digunakan oleh komponen RankingPreview.
+      rankings.value = (rankingData ?? []).map((item) => ({
+        id: item.id,
+        rank: item.rank,
+        preference_value: item.preference_value,
+        positive_distance: item.positive_distance,
+        negative_distance: item.negative_distance,
+
+        participant: {
+          id: item.participant_id,
+          code: item.participant_code,
+          name: item.participant_name,
+        },
+      }));
+
+      return true;
     } catch (err) {
       error.value = err.message || "Gagal mengambil data dashboard.";
+
       console.error("Dashboard error:", err);
+
+      return false;
     } finally {
       loading.value = false;
     }
-  };
+  }
 
   return {
     batch,
